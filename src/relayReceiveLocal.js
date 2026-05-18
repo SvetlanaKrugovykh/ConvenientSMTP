@@ -39,13 +39,17 @@ module.exports.relayReceiveLocal = async function (stream, session, callback, co
       }
 
       const subject = parsed.subject || 'No Subject'
-      const text = parsed.text || parsed.html || ''
+      const text = parsed.text || ''
+      const html = typeof parsed.html === 'string' ? parsed.html : ''
       const attachments = parsed.attachments || []
       const messageId = parsed.messageId
       const inReplyTo = parsed.inReplyTo
-      const references = Array.isArray(parsed.references)
-        ? parsed.references
-        : (parsed.references ? [parsed.references] : [])
+      let references = []
+      if (Array.isArray(parsed.references)) {
+        references = parsed.references
+      } else if (parsed.references) {
+        references = [parsed.references]
+      }
       const referencesText = references.length
         ? references.join(', ')
         : 'N/A'
@@ -55,7 +59,7 @@ module.exports.relayReceiveLocal = async function (stream, session, callback, co
       logger.info(`In-Reply-To: ${inReplyTo}`)
       logger.info(`References: ${referencesText}`)
 
-      await processEmail(recipients, sender, subject, text, attachments, configData, {
+      await processEmail(recipients, sender, subject, { text, html }, attachments, configData, {
         messageId,
         inReplyTo,
         references,

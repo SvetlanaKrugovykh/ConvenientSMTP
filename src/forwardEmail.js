@@ -3,7 +3,7 @@ const logger = require('./logger')
 require('dotenv').config()
 
 module.exports.forwardEmail = async function (recipient, configData, letterData) {
-  const { to, from, subject, text, attachmentPaths } = letterData
+  const { to, from, subject, text, html, attachmentPaths, forwardAttachments } = letterData
   const forwardAddresses = configData.forwardingRules.forwardRules[recipient]
   logger.info('Forwarding email to:', forwardAddresses)
 
@@ -16,7 +16,7 @@ module.exports.forwardEmail = async function (recipient, configData, letterData)
       }
 
       try {
-        const success = await sendEmail(forwardAddress, from, subject, text, attachmentPaths)
+        const success = await sendEmail(forwardAddress, from, subject, text, html, attachmentPaths, forwardAttachments)
         if (success) {
           logger.info(`Email successfully forwarded to ${forwardAddress}`)
         } else {
@@ -31,7 +31,7 @@ module.exports.forwardEmail = async function (recipient, configData, letterData)
   }
 }
 
-async function sendEmail(forwardAddress, from, subject, text, attachmentPaths) {
+async function sendEmail(forwardAddress, from, subject, text, html, attachmentPaths, forwardAttachments) {
   const transporter = nodemailer.createTransport({
     service: 'gmail',
     auth: {
@@ -44,11 +44,14 @@ async function sendEmail(forwardAddress, from, subject, text, attachmentPaths) {
     from: process.env.EMAIL_USER_SILVER,
     to: forwardAddress,
     subject: subject || 'Forwarded Email',
-    text: text || '',
+    text: text || undefined,
+    html: html || undefined,
     replyTo: from,
-    attachments: attachmentPaths.map((filePath) => ({
-      path: filePath,
-    })),
+    attachments: Array.isArray(forwardAttachments) && forwardAttachments.length > 0
+      ? forwardAttachments
+      : attachmentPaths.map((filePath) => ({
+          path: filePath,
+        })),
     headers: {
       'X-Relay-Processed': 'true'
     }

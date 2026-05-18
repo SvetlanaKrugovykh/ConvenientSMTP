@@ -1,9 +1,11 @@
 const configData = require('../src/config')
 const axios = require('axios')
-const fs = require('fs')
+const fs = require('node:fs')
 const FormData = require('form-data')
 const logger = require('../src/logger')
 require('dotenv').config()
+
+const TELEGRAM_SEND_DELAY_MS = Math.max(0, Number(process.env.TELEGRAM_SEND_DELAY_MS) || 4000)
 
 function delay(ms) {
   return new Promise(resolve => setTimeout(resolve, ms))
@@ -19,27 +21,41 @@ function splitMessage(text, maxLen = 4096) {
   return parts
 }
 
-module.exports.reSendToTheTelegram = async function (to, from, subject, text, attachmentPaths, forwardArray, metadata) {
+module.exports.reSendToTheTelegram = async function (to, from, subject, payload, forwardArray, metadata) {
   try {
     const recipients = [...(forwardArray || []), to]
+    const body = payload?.body || {}
+    const attachmentPaths = payload?.attachmentPaths || []
+    const normalizedAttachments = payload?.normalizedAttachments || []
+    const safeText = typeof body?.text === 'string' ? body.text : ''
+    const safeHtml = typeof body?.html === 'string' ? body.html : ''
+    const attachmentsToSend = Array.isArray(normalizedAttachments) && normalizedAttachments.length > 0
+      ? normalizedAttachments
+      : (attachmentPaths || []).map((filePath) => ({ path: filePath }))
 
     for (const recipient of recipients) {
       if (recipient.includes(process.env.DOMEN)) {
         const tgIds = configData.forwardingRules.rcptToTg[recipient]?.split(',').map(id => id.trim())
         if (tgIds && tgIds.length > 0) {
           for (const tgId of tgIds) {
-            let cleanText = text
-            if (/<[a-z][\s\S]*>/i.test(text)) {
-              cleanText = text.replace(/<[^>]+>/g, '').replace(/\s{2,}/g, ' ').trim()
+            let cleanText = safeText
+            if (!cleanText.trim() && safeHtml.trim()) {
+              cleanText = extractTextFromHtml(safeHtml)
+            }
+            if (/<[a-z][\s\S]*>/i.test(cleanText)) {
+              cleanText = cleanText.replace(/<[^>]+>/g, '').replace(/\s{2,}/g, ' ').trim()
             }
 
             cleanText = fixEncoding(cleanText)
             const fixedSubject = fixEncoding(subject)
             const fixedFrom = fixEncoding(from)
 
-            const references = Array.isArray(metadata?.references)
-              ? metadata.references
-              : (metadata?.references ? [metadata.references] : [])
+            let references = []
+            if (Array.isArray(metadata?.references)) {
+              references = metadata.references
+            } else if (metadata?.references) {
+              references = [metadata.references]
+            }
 
             const referencesText = references.length
               ? references.join(', ')
@@ -69,7 +85,7 @@ module.exports.reSendToTheTelegram = async function (to, from, subject, text, at
                   parse_mode: 'Markdown'
                 })
                 logger.info(`Message part sent to Telegram ID ${tgId}`)
-                await delay(800)
+                await delay(TELEGRAM_SEND_DELAY_MS)
               } catch (error) {
                 logger.warn(`Markdown failed, retrying as plain text: ${error.response?.data || error.message}`)
                 try {
@@ -78,29 +94,34 @@ module.exports.reSendToTheTelegram = async function (to, from, subject, text, at
                     text: part
                   })
                   logger.info(`Message part sent as plain text to Telegram ID ${tgId}`)
+                  await delay(TELEGRAM_SEND_DELAY_MS)
                 } catch (retryError) {
                   logger.error(`Failed to send message part to Telegram ID ${tgId}: ${retryError.response?.data || retryError.message}`)
                 }
               }
             }
 
-            for (const filePath of attachmentPaths) {
-              if (fs.existsSync(filePath)) {
+            for (const attachment of attachmentsToSend) {
+              const filePath = attachment.path
+              if (filePath && fs.existsSync(filePath)) {
                 const formData = new FormData()
                 formData.append('chat_id', tgId)
-                formData.append('document', fs.createReadStream(filePath))
+                formData.append('document', fs.createReadStream(filePath), {
+                  filename: attachment.filename,
+                  contentType: attachment.contentType,
+                })
 
                 try {
                   await axios.post(`https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/sendDocument`, formData, {
                     headers: formData.getHeaders(),
                   })
                   logger.info(`File sent to Telegram ID ${tgId}: ${filePath}`)
-                  await delay(800)
+                  await delay(TELEGRAM_SEND_DELAY_MS)
                 } catch (error) {
                   logger.error(`Failed to send file to Telegram ID ${tgId}:`, error.response?.data || error.message, filePath)
                 }
               } else {
-                logger.warn(`File not found: ${filePath}`)
+                logger.warn(`File not found: ${filePath || 'N/A'}`)
               }
             }
           }
@@ -162,4 +183,29 @@ function processHeaderField(text) {
 function escapeMarkdown(text) {
   if (!text) return ''
   return text.replace(/([_*\[\]()~`>#+\-=|{}.!\\$])/g, '\\$1')
+}
+
+function extractTextFromHtml(html) {
+  if (!html) return ''
+
+  let out = html
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<head[\s\S]*?<\/head>/gi, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/p>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+
+  out = out
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/\s{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+
+  return out
 }
