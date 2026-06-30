@@ -1,209 +1,293 @@
-const dns = require('dns').promises
-const SMTPConnection = require('smtp-connection')
-const fs = require('fs')
-const path = require('path')
-const logger = require('./logger')
-const configData = require('./config')
+const dns = require("dns").promises
+const SMTPConnection = require("smtp-connection")
+const fs = require("fs")
+const path = require("path")
+const logger = require("./logger")
+const configData = require("./config")
 
-const notifyDeliveryFailure = require('./deliverRelay')
+const notifyDeliveryFailure = require("./deliverRelay")
 const sentDeliveryFailures = new Set()
 
-const simpleParser = require('mailparser').simpleParser
-require('dotenv').config()
+const simpleParser = require("mailparser").simpleParser
+require("dotenv").config()
 
+module.exports.relaySend = async function (
+	stream,
+	session,
+	callback,
+	serverConfig,
+) {
+	const sender = session.envelope.mailFrom.address.trim().toLowerCase()
+	const recipients = session.envelope.rcptTo.map((rcpt) =>
+		rcpt.address.trim().toLowerCase(),
+	)
 
-module.exports.relaySend = async function (stream, session, callback, serverConfig) {
+	logger.info(
+		`relaySend called for sender: ${sender}, recipients: ${recipients.join(", ")}`,
+	)
 
-  const sender = session.envelope.mailFrom.address.trim().toLowerCase()
-  const recipients = session.envelope.rcptTo.map((rcpt) => rcpt.address.trim().toLowerCase())
+	const senderDomain = sender.split("@")[1]
 
-  logger.info(`relaySend called for sender: ${sender}, recipients: ${recipients.join(', ')}`)
+	try {
+		if (!configData.forwardingRules.ownDomains.includes(senderDomain)) {
+			logger.warn(
+				`Rejected email from sender: ${sender}. Domain ${senderDomain} is not in ownDomains.`,
+			)
+			return callback(
+				new Error(`Sender domain ${senderDomain} is not allowed.`),
+			)
+		}
 
-  const senderDomain = sender.split('@')[1]
+		const emailContent = await parseStream(stream)
+		const { subject, text, html, attachments } = emailContent
+		const attachmentPaths = saveAttachments(attachments)
 
-  try {
-    if (!configData.forwardingRules.ownDomains.includes(senderDomain)) {
-      logger.warn(`Rejected email from sender: ${sender}. Domain ${senderDomain} is not in ownDomains.`)
-      return callback(new Error(`Sender domain ${senderDomain} is not allowed.`))
-    }
+		for (const recipient of recipients) {
+			const domain = recipient.split("@")[1]
+			logger.info(`Resolving MX for domain: ${domain}`)
 
-    const emailContent = await parseStream(stream)
+			let mxRecords
+			try {
+				mxRecords = await dns.resolveMx(domain)
+			} catch (err) {
+				logger.error(`Failed to resolve MX for ${domain}:`, err)
+				continue
+			}
 
-    const { subject, text, attachments } = emailContent
-    const attachmentPaths = saveAttachments(attachments)
+			mxRecords.sort((a, b) => a.priority - b.priority)
+			const targetMX = mxRecords[0].exchange
 
-    for (const recipient of recipients) {
-      const domain = recipient.split('@')[1]
-      logger.info(`Resolving MX for domain: ${domain}`)
+			logger.info(`Using MX server: ${targetMX} for recipient: ${recipient}`)
 
-      let mxRecords
-      try {
-        mxRecords = await dns.resolveMx(domain)
-      } catch (err) {
-        logger.error(`Failed to resolve MX for ${domain}:`, err)
-        continue
-      }
+			logger.info(
+				`[DEBUG] About to create SMTPConnection with name: "${serverConfig.name}"`,
+			)
 
-      mxRecords.sort((a, b) => a.priority - b.priority)
-      const targetMX = mxRecords[0].exchange
+			logger.info(`EHLO/HELO will be sent as: "${serverConfig.name}"`)
 
-      logger.info(`Using MX server: ${targetMX} for recipient: ${recipient}`)
+			const connection = new SMTPConnection({
+				host: targetMX,
+				port: 25,
+				tls: { rejectUnauthorized: false },
+				name: serverConfig.name,
+				localAddress: serverConfig.host,
+			})
 
-      logger.info(`[DEBUG] About to create SMTPConnection with name: "${serverConfig.name}"`)
+			try {
+				await new Promise((resolve, reject) => {
+					connection.connect(() => {
+						logger.info(`Connected to target MX for recipient: ${recipient}`)
+						logger.info(`HELO/EHLO sent as: ${serverConfig.name}`)
+						resolve()
+					})
+					connection.on("error", reject)
+				})
 
-      logger.info(`EHLO/HELO will be sent as: "${serverConfig.name}"`)
+				const envelope = { from: sender, to: recipient }
 
-      const connection = new SMTPConnection({
-        host: targetMX,
-        port: 25,
-        tls: { rejectUnauthorized: false },
-        name: serverConfig.name,
-        localAddress: serverConfig.host
-      })
+				await new Promise((resolve, reject) => {
+					connection.send(
+						envelope,
+						buildRawMessage({
+							sender,
+							recipient,
+							subject,
+							text,
+							html,
+							attachmentPaths,
+						}),
+						(err, info) => {
+							if (err) return reject(err)
+							logger.info(`Mail sent to ${recipient}:`, info)
+							resolve(info)
+						},
+					)
+				})
 
-      try {
-        await new Promise((resolve, reject) => {
-          connection.connect(() => {
-            logger.info(`Connected to target MX for recipient: ${recipient}`)
-            logger.info(`HELO/EHLO sent as: ${serverConfig.name}`)
-            resolve()
-          })
-          connection.on('error', reject)
-        })
+				connection.quit()
+			} catch (err) {
+				logger.error(`Error sending mail to ${recipient}:`, err)
+				try {
+					const failureKey = `${recipient}|${sender}|${subject}|${err?.message || err}`
+					if (sentDeliveryFailures.has(failureKey)) {
+						logger.info(
+							`Delivery failure notification already sent for: ${failureKey}`,
+						)
+					} else {
+						sentDeliveryFailures.add(failureKey)
+						await notifyDeliveryFailure({
+							recipient,
+							sender,
+							subject,
+							error: err,
+						})
+					}
+				} catch (notifyErr) {
+					logger.warn(
+						"notifyDeliveryFailure failed:",
+						notifyErr && (notifyErr.message || notifyErr),
+					)
+				}
+			}
+		}
 
-        const envelope = { from: sender, to: recipient }
-
-        await new Promise((resolve, reject) => {
-          connection.send(envelope, buildRawMessage({ sender, recipient, subject, text, attachmentPaths }), (err, info) => {
-            if (err) return reject(err)
-            logger.info(`Mail sent to ${recipient}:`, info)
-            resolve(info)
-          })
-        })
-
-        connection.quit()
-      } catch (err) {
-        logger.error(`Error sending mail to ${recipient}:`, err)
-        try {
-          const failureKey = `${recipient}|${sender}|${subject}|${err?.message || err}`
-          if (sentDeliveryFailures.has(failureKey)) {
-            logger.info(`Delivery failure notification already sent for: ${failureKey}`)
-          } else {
-            sentDeliveryFailures.add(failureKey)
-            await notifyDeliveryFailure({
-              recipient,
-              sender,
-              subject,
-              error: err
-            })
-          }
-        } catch (notifyErr) {
-          logger.warn('notifyDeliveryFailure failed:', notifyErr && (notifyErr.message || notifyErr))
-        }
-      }
-    }
-
-    callback()
-  } catch (error) {
-    logger.error('Error in relaySend:', error)
-    callback(error)
-  }
+		callback()
+	} catch (error) {
+		logger.error("Error in relaySend:", error)
+		callback(error)
+	}
 }
 
 async function parseStream(stream) {
-  return new Promise((resolve, reject) => {
-    simpleParser(stream, (err, parsed) => {
-      if (err) return reject(err)
-      resolve(parsed)
-    })
-  })
+	return new Promise((resolve, reject) => {
+		simpleParser(stream, (err, parsed) => {
+			if (err) return reject(err)
+			resolve(parsed)
+		})
+	})
 }
 
 function saveAttachments(attachments) {
-  const attachmentPaths = []
-  const attachmentDir = process.env.ATTACHMENT_PATH || './attachments'
+	const attachmentPaths = []
+	const attachmentDir = process.env.ATTACHMENT_PATH || "./attachments"
 
-  if (!fs.existsSync(attachmentDir)) {
-    fs.mkdirSync(attachmentDir, { recursive: true })
-  }
+	if (!fs.existsSync(attachmentDir)) {
+		fs.mkdirSync(attachmentDir, { recursive: true })
+	}
 
-  attachments.forEach((attachment) => {
-    const filename = path.basename(attachment.filename)
-    const attachmentPath = path.join(attachmentDir, filename)
+	attachments.forEach((attachment) => {
+		const filename = path.basename(attachment.filename)
+		const attachmentPath = path.join(attachmentDir, filename)
 
-    fs.writeFileSync(attachmentPath, attachment.content)
-    attachmentPaths.push(attachmentPath)
-  })
+		fs.writeFileSync(attachmentPath, attachment.content)
+		attachmentPaths.push(attachmentPath)
+	})
 
-  return attachmentPaths
+	return attachmentPaths
 }
 
-function buildRawMessage({ sender, recipient, subject, text, attachmentPaths, inReplyTo = null, references = null }) {
-  let message = ''
-  const boundary = '----=_NodeMailerBoundary'
+function buildRawMessage({
+	sender,
+	recipient,
+	subject,
+	text,
+	html,
+	attachmentPaths,
+	inReplyTo = null,
+	references = null,
+}) {
+	const altBoundary = "----=_AltBoundary_" + Date.now()
+	const mixedBoundary = "----=_MixedBoundary_" + Date.now()
 
-  const messageId = `<${Date.now()}-${Math.random().toString(36).substring(2)}@${sender.split('@')[1]}>`
-  console.log(`Generated Message-ID: ${messageId}`)
+	const hasAttachments =
+		Array.isArray(attachmentPaths) && attachmentPaths.length > 0
+	const hasHtml = !!html
+	const hasText = !!text
 
-  const encodedSubject = `=?UTF-8?B?${Buffer.from(subject).toString('base64')}?=`
+	const messageId = `<${Date.now()}-${Math.random().toString(36).substring(2)}@${sender.split("@")[1]}>`
+	console.log(`Generated Message-ID: ${messageId}`)
 
-  message += `From: ${sender}\r\n`
-  message += `To: ${recipient}\r\n`
-  message += `Subject: ${encodedSubject}\r\n`
-  message += `Message-ID: ${messageId}\r\n`
-  message += `Date: ${new Date().toUTCString()}\r\n`
-  message += `List-Unsubscribe: <mailto:unsubscribe@silver-service.com.ua>\r\n`
-  message += `MIME-Version: 1.0\r\n`
-  message += `X-Relay-Processed: true\r\n`
+	const encodedSubject = `=?UTF-8?B?${Buffer.from(subject || "").toString("base64")}?=`
 
-  if (Array.isArray(attachmentPaths) && attachmentPaths.length > 0) {
-    message += `Content-Type: multipart/mixed; boundary="${boundary}"\r\n\r\n`
+	let message = ""
+	message += `From: ${sender}\r\n`
+	message += `To: ${recipient}\r\n`
+	message += `Subject: ${encodedSubject}\r\n`
+	message += `Message-ID: ${messageId}\r\n`
+	message += `Date: ${new Date().toUTCString()}\r\n`
+	message += `List-Unsubscribe: <mailto:unsubscribe@silver-service.com.ua>\r\n`
+	message += `MIME-Version: 1.0\r\n`
+	message += `X-Relay-Processed: true\r\n`
 
-    message += `--${boundary}\r\n`
-    message += `Content-Type: text/plain; charset="utf-8"\r\n`
-    message += `Content-Transfer-Encoding: 7bit\r\n\r\n`
-    message += `${text}\r\n\r\n`
+	// Собирает multipart/alternative часть (text + html)
+	function buildAlternativePart(boundary) {
+		let part = ""
 
-    attachmentPaths.forEach((filePath) => {
-      const filename = path.basename(filePath)
-      const content = fs.readFileSync(filePath).toString('base64')
-      const mimeType = getMimeType(filename)
+		if (hasText) {
+			part += `--${boundary}\r\n`
+			part += `Content-Type: text/plain; charset="utf-8"\r\n`
+			part += `Content-Transfer-Encoding: base64\r\n\r\n`
+			part += `${base64Wrap(Buffer.from(text).toString("base64"))}\r\n\r\n`
+		}
 
-      message += `--${boundary}\r\n`
-      message += `Content-Type: ${mimeType}; name="${filename}"\r\n`
-      message += `Content-Disposition: attachment; filename="${filename}"\r\n`
-      message += `Content-Transfer-Encoding: base64\r\n\r\n`
-      message += `${content}\r\n`
-    })
+		if (hasHtml) {
+			part += `--${boundary}\r\n`
+			part += `Content-Type: text/html; charset="utf-8"\r\n`
+			part += `Content-Transfer-Encoding: base64\r\n\r\n`
+			part += `${base64Wrap(Buffer.from(html).toString("base64"))}\r\n\r\n`
+		}
 
-    message += `--${boundary}--\r\n`
-  } else {
-    message += `Content-Type: text/plain; charset="utf-8"\r\n`
-    message += `Content-Transfer-Encoding: 7bit\r\n\r\n`
-    message += `${text}\r\n`
-  }
+		part += `--${boundary}--\r\n`
+		return part
+	}
 
-  return message
+	if (hasAttachments) {
+		// multipart/mixed -> [ multipart/alternative(text+html), attachment, attachment, ... ]
+		message += `Content-Type: multipart/mixed; boundary="${mixedBoundary}"\r\n\r\n`
+
+		message += `--${mixedBoundary}\r\n`
+		if (hasHtml) {
+			message += `Content-Type: multipart/alternative; boundary="${altBoundary}"\r\n\r\n`
+			message += buildAlternativePart(altBoundary)
+		} else {
+			message += `Content-Type: text/plain; charset="utf-8"\r\n`
+			message += `Content-Transfer-Encoding: base64\r\n\r\n`
+			message += `${base64Wrap(Buffer.from(text || "").toString("base64"))}\r\n`
+		}
+		message += `\r\n`
+
+		attachmentPaths.forEach((filePath) => {
+			const filename = path.basename(filePath)
+			const content = fs.readFileSync(filePath).toString("base64")
+			const mimeType = getMimeType(filename)
+
+			message += `--${mixedBoundary}\r\n`
+			message += `Content-Type: ${mimeType}; name="${filename}"\r\n`
+			message += `Content-Disposition: attachment; filename="${filename}"\r\n`
+			message += `Content-Transfer-Encoding: base64\r\n\r\n`
+			message += `${base64Wrap(content)}\r\n`
+		})
+
+		message += `--${mixedBoundary}--\r\n`
+	} else if (hasHtml) {
+		// Нет вложений, но есть html -> multipart/alternative
+		message += `Content-Type: multipart/alternative; boundary="${altBoundary}"\r\n\r\n`
+		message += buildAlternativePart(altBoundary)
+	} else {
+		// Только текст, как раньше
+		message += `Content-Type: text/plain; charset="utf-8"\r\n`
+		message += `Content-Transfer-Encoding: base64\r\n\r\n`
+		message += `${base64Wrap(Buffer.from(text || "").toString("base64"))}\r\n`
+	}
+
+	return message
+}
+
+// Разбивает base64-строку на строки по 76 символов, как того требует RFC 2045
+function base64Wrap(base64String) {
+	return base64String.replace(/.{1,76}/g, "$&\r\n").trim()
 }
 
 function getMimeType(filename) {
-  const extension = filename.split('.').pop().toLowerCase()
-  switch (extension) {
-    case 'png':
-      return 'image/png'
-    case 'jpg':
-    case 'jpeg':
-      return 'image/jpeg'
-    case 'pdf':
-      return 'application/pdf'
-    case 'txt':
-      return 'text/plain'
-    default:
-      return 'application/octet-stream'
-  }
+	const extension = filename.split(".").pop().toLowerCase()
+	switch (extension) {
+		case "png":
+			return "image/png"
+		case "jpg":
+		case "jpeg":
+			return "image/jpeg"
+		case "pdf":
+			return "application/pdf"
+		case "txt":
+			return "text/plain"
+		default:
+			return "application/octet-stream"
+	}
 }
 
 setInterval(() => {
-  logger.info(`Clearing sentDeliveryFailures cache, had ${sentDeliveryFailures.size} entries`)
-  sentDeliveryFailures.clear()
+	logger.info(
+		`Clearing sentDeliveryFailures cache, had ${sentDeliveryFailures.size} entries`,
+	)
+	sentDeliveryFailures.clear()
 }, 24 * 3600000)
