@@ -31,7 +31,7 @@ module.exports.forwardEmail = async function (recipient, configData, letterData)
   }
 }
 
-async function sendEmail(forwardAddress, from, subject, text, html, attachmentPaths, forwardAttachments) {
+async function sendEmail(forwardAddress, from, subject, text, html, attachmentPaths, forwardAttachments, options = {}) {
   const transporter = nodemailer.createTransport({
     service: 'gmail',
     auth: {
@@ -47,6 +47,7 @@ async function sendEmail(forwardAddress, from, subject, text, html, attachmentPa
     text: text || undefined,
     html: html || undefined,
     replyTo: from,
+    ...(options.messageId ? { messageId: options.messageId } : {}),
     attachments: Array.isArray(forwardAttachments) && forwardAttachments.length > 0
       ? forwardAttachments
       : attachmentPaths.map((filePath) => ({
@@ -63,6 +64,12 @@ async function sendEmail(forwardAddress, from, subject, text, html, attachmentPa
     return true
   } catch (error) {
     logger.error(`Error sending email to ${forwardAddress}: ${error.message}`)
+    if (options.throwOnError) throw error
     return false
   }
+}
+
+// Used by the delivery queue: one forwarding address per call, failures are thrown so they can be retried
+module.exports.forwardOne = async function ({ to, from, subject, text, html, attachments, messageId }) {
+  await sendEmail(to, from, subject, text, html, [], attachments, { throwOnError: true, messageId })
 }

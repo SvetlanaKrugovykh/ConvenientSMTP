@@ -41,16 +41,20 @@ const relayPassIPs = fs
 const ownDomains = fs
   .readFileSync(path.join(__dirname, '../config', 'own_domains'), 'utf-8')
   .split('\n')
-  .map(domain => domain.trim())
+  .map(domain => domain.trim().toLowerCase())
   .filter(Boolean)
 
 const validRecipients = fs
   .readFileSync(path.join(__dirname, '../config', 'rcpt_to.in_host_list'), 'utf-8')
   .split('\n')
-  .map(email => email.trim())
+  .map(email => email.trim().toLowerCase())
   .filter(Boolean)
 
-const forwardRules = require('../config/forwarding-rules').forwardRules
+// Incoming addresses are lowercased by the server, so config keys must be too
+const forwardRules = Object.fromEntries(
+  Object.entries(require('../config/forwarding-rules').forwardRules)
+    .map(([email, addresses]) => [email.trim().toLowerCase(), addresses])
+)
 const users = require('../config/users').users
 
 const rcptToTg = fs
@@ -59,7 +63,7 @@ const rcptToTg = fs
   .map(line => line.split(';'))
   .reduce((acc, [email, tgId]) => {
     if (email && tgId) {
-      acc[email.trim()] = tgId.trim()
+      acc[email.trim().toLowerCase()] = tgId.trim()
     }
     return acc
   }, {})

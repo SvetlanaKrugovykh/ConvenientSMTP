@@ -10,6 +10,11 @@ const { canConnect } = require('./src/connectionLimiter')
 require('dotenv').config()
 const updateTables = require('./db/tablesUpdate').updateTables
 
+// Optional delivery queue (retries). Disabled unless QUEUE_ENABLED=true in .env; nothing of it is loaded otherwise.
+const queueEnabled = process.env.QUEUE_ENABLED === 'true'
+const queue = queueEnabled ? require('./src/mailQueue') : null
+const handleQueuedData = queueEnabled ? require('./src/queueIntake').handleQueuedData : null
+
 try {
   updateTables()
 } catch (err) {
@@ -36,6 +41,7 @@ const serverConfig = getServerConfig()
 logger.info('Valid recipients:', configData.forwardingRules.validRecipients)
 
 function handleOnData(stream, session, callback) {
+  if (queueEnabled) return handleQueuedData(stream, session, callback, configData)
   logger.info('onData called')
   try {
     const sender = session.envelope.mailFrom.address.toLowerCase()
@@ -54,7 +60,7 @@ function handleOnData(stream, session, callback) {
     if (remoteIP === configData.server_IN) {
       logger.info(`isPassIP: ${isPassIP}, isAllowedRelayIP: ${isAllowedRelayIP}, session.authUser: ${session.authUser}`)
       if (isPassIP || (isAllowedRelayIP && session.authUser)) {
-        if (recipients.some(r => r.endsWith('@silver-service.com.ua'))) {
+        if (recipients.some(r => configData.forwardingRules.ownDomains.includes(r.split('@')[1]))) {
           logger.info('Handling as relayReceiveLocal (local incoming mail from trusted IP)')
           relayReceiveLocal(stream, session, callback, configData)
         } else {
@@ -191,6 +197,9 @@ const server = new SMTPServer({
 module.exports.server = server
 
 module.exports.startServer = function () {
+  logger.info(`Delivery queue: ${queueEnabled ? 'ENABLED' : 'disabled'}`)
+  if (queueEnabled) queue.startQueue(configData)
+
   server.listen(serverConfig.port, serverConfig.host, () => {
     console.log(`${serverConfig.host}:${serverConfig.port}`)
     logger.info('SMTP server started on server ' + serverConfig.host + ' and port ' + serverConfig.port)

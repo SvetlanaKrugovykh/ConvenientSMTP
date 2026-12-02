@@ -56,7 +56,7 @@ function guessExtensionByContentType(contentType) {
   return ''
 }
 
-module.exports.processEmail = async function (recipients, sender, subject, body, attachments, configData, metadata) {
+module.exports.processEmail = async function (recipients, sender, subject, body, attachments, configData, metadata, options = {}) {
   try {
     logger.info('processEmail called', { recipients, sender, subject, attachmentsCount: attachments.length })
     if (!metadata.messageId) {
@@ -82,7 +82,8 @@ module.exports.processEmail = async function (recipients, sender, subject, body,
           messageId: metadata.messageId,
           inReplyTo: metadata.inReplyTo,
           references: metadata.references,
-        }
+        },
+        { throwOnError: options.strict }
       )
       await reSendToTheTelegram(
         recipient,
@@ -96,7 +97,7 @@ module.exports.processEmail = async function (recipients, sender, subject, body,
         forwardArray,
         metadata
       )
-      if (process.env.DO_FORWARD === 'true' && forwardArray) {
+      if (!options.skipForward && process.env.DO_FORWARD === 'true' && forwardArray) {
         const letterData = {
           to: recipient,
           from: sender,
@@ -113,5 +114,9 @@ module.exports.processEmail = async function (recipients, sender, subject, body,
     logger.info('Email processed for all recipients')
   } catch (err) {
     logger.error(`processEmail error: ${err?.message || err}`)
+    if (options.strict) throw err
   }
 }
+
+module.exports.sanitizeAttachmentName = sanitizeAttachmentName
+module.exports.guessExtensionByContentType = guessExtensionByContentType

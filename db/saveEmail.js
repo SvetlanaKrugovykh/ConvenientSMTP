@@ -12,7 +12,7 @@ const pool = new Pool({
   port: process.env.PAY_DB_PORT,
 })
 
-module.exports.saveEmail = async function (to, from, subject, body, attachments = [], metadata = {}) {
+module.exports.saveEmail = async function (to, from, subject, body, attachments = [], metadata = {}, options = {}) {
   const { messageId, inReplyTo, references } = metadata
   const client = await pool.connect()
   try {
@@ -38,6 +38,7 @@ module.exports.saveEmail = async function (to, from, subject, body, attachments 
   } catch (err) {
     await client.query('ROLLBACK')
     logger.error('Error saving email:', err)
+    if (options.throwOnError) throw err
   } finally {
     client.release()
   }

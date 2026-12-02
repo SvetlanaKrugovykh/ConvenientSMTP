@@ -1,6 +1,7 @@
 const dns = require("dns").promises
 const SMTPConnection = require("smtp-connection")
 const fs = require("fs")
+const os = require("os")
 const path = require("path")
 const logger = require("./logger")
 const configData = require("./config")
@@ -175,6 +176,7 @@ function buildRawMessage({
 	attachmentPaths,
 	inReplyTo = null,
 	references = null,
+	messageId: fixedMessageId = null,
 }) {
 	const altBoundary = "----=_AltBoundary_" + Date.now()
 	const mixedBoundary = "----=_MixedBoundary_" + Date.now()
@@ -184,7 +186,7 @@ function buildRawMessage({
 	const hasHtml = !!html
 	const hasText = !!text
 
-	const messageId = `<${Date.now()}-${Math.random().toString(36).substring(2)}@${sender.split("@")[1]}>`
+	const messageId = fixedMessageId || `<${Date.now()}-${Math.random().toString(36).substring(2)}@${sender.split("@")[1]}>`
 	console.log(`Generated Message-ID: ${messageId}`)
 
 	const encodedSubject = `=?UTF-8?B?${Buffer.from(subject || "").toString("base64")}?=`
@@ -195,7 +197,10 @@ function buildRawMessage({
 	message += `Subject: ${encodedSubject}\r\n`
 	message += `Message-ID: ${messageId}\r\n`
 	message += `Date: ${new Date().toUTCString()}\r\n`
-	message += `List-Unsubscribe: <mailto:unsubscribe@silver-service.com.ua>\r\n`
+	const unsubscribe = `unsubscribe@${sender.split("@")[1]}`
+	if (configData.forwardingRules.validRecipients.includes(unsubscribe)) {
+		message += `List-Unsubscribe: <mailto:${unsubscribe}>\r\n`
+	}
 	message += `MIME-Version: 1.0\r\n`
 	message += `X-Relay-Processed: true\r\n`
 
@@ -283,6 +288,79 @@ function getMimeType(filename) {
 		default:
 			return "application/octet-stream"
 	}
+}
+
+// Used by the delivery queue: sends one stored message to one recipient and throws on any
+// failure (unlike relaySend, which only reports it), so the queue can retry.
+module.exports.deliverOne = async function ({ sender, recipient, raw, serverConfig, messageId }) {
+	const senderDomain = sender.split("@")[1]
+	if (!configData.forwardingRules.ownDomains.includes(senderDomain)) {
+		const error = new Error(`Sender domain ${senderDomain} is not allowed.`)
+		error.permanent = true
+		throw error
+	}
+
+	const { subject, text, html, attachments } = await simpleParser(raw)
+	const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "smtp-out-"))
+	try {
+		const attachmentPaths = attachments.map((attachment, index) => {
+			const dir = path.join(workDir, String(index))
+			fs.mkdirSync(dir)
+			const filePath = path.join(dir, path.basename(attachment.filename || `attachment-${index + 1}`))
+			fs.writeFileSync(filePath, attachment.content)
+			return filePath
+		})
+		const message = buildRawMessage({ sender, recipient, subject, text, html, attachmentPaths, messageId })
+
+		const domain = recipient.split("@")[1]
+		const mxRecords = await dns.resolveMx(domain)
+		if (!mxRecords.length) throw new Error(`No MX records for ${domain}`)
+		mxRecords.sort((a, b) => a.priority - b.priority)
+
+		let lastError
+		for (const mx of mxRecords) {
+			try {
+				return await sendToHost(mx.exchange, serverConfig, sender, recipient, message)
+			} catch (err) {
+				lastError = err
+				if (err.responseCode) break // the server answered, do not try other MX hosts
+			}
+		}
+		throw lastError
+	} finally {
+		fs.rmSync(workDir, { recursive: true, force: true })
+	}
+}
+
+function sendToHost(host, serverConfig, sender, recipient, message) {
+	return new Promise((resolve, reject) => {
+		const connection = new SMTPConnection({
+			host,
+			port: 25,
+			tls: { rejectUnauthorized: false },
+			name: serverConfig.name,
+			localAddress: serverConfig.host,
+			connectionTimeout: 60000,
+			socketTimeout: 120000,
+		})
+		let settled = false
+		const finish = (err, info) => {
+			if (settled) return
+			settled = true
+			clearTimeout(timer)
+			if (err) {
+				try { connection.close() } catch (_) { }
+				return reject(err)
+			}
+			try { connection.quit() } catch (_) { }
+			resolve(info)
+		}
+		const timer = setTimeout(() => finish(new Error("SMTP delivery timed out")), 10 * 60000)
+		connection.on("error", finish)
+		connection.connect(() => {
+			connection.send({ from: sender, to: recipient }, message, finish)
+		})
+	})
 }
 
 setInterval(() => {

@@ -34,8 +34,9 @@ module.exports.reSendToTheTelegram = async function (to, from, subject, payload,
       : (attachmentPaths || []).map((filePath) => ({ path: filePath }))
 
     for (const recipient of recipients) {
-      if (recipient.includes(process.env.DOMEN)) {
-        const tgIds = configData.forwardingRules.rcptToTg[recipient]?.split(',').map(id => id.trim())
+      const recipientDomain = recipient.split('@')[1]?.toLowerCase()
+      if (recipient.includes(process.env.DOMEN) || configData.forwardingRules.ownDomains.includes(recipientDomain)) {
+        const tgIds = configData.forwardingRules.rcptToTg[recipient.toLowerCase()]?.split(',').map(id => id.trim())
         if (tgIds && tgIds.length > 0) {
           for (const tgId of tgIds) {
             let cleanText = safeText
